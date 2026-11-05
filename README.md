@@ -1,12 +1,13 @@
 # Claude Desktop Code Session Restore
 
-Bridge Claude Desktop **Code** sessions and plain Claude Code CLI sessions on macOS, without copying login state. It covers three scenarios:
+Bridge Claude Desktop **Code** sessions and plain Claude Code CLI sessions on macOS, without copying login state. It covers these scenarios:
 
 | Scenario | Commands |
 | --- | --- |
 | The Code sidebar lost sessions after switching Claude accounts or Desktop profiles | `snapshot --register`, then `sync` |
 | Make a plain Claude Code CLI session appear in Desktop Code | `adopt-cli` |
 | Continue a Desktop Code session in the plain Claude Code CLI | `export-cli` |
+| Explicitly reset the old local account before switching accounts | Separate cleanup module: `scan`, `prepare`, `apply`, `audit` |
 
 This repository contains:
 
@@ -86,6 +87,35 @@ The CLI session id is <cliSessionId>.
 Do not copy cookies, IndexedDB, Local Storage, or any login state.
 Run adopt-cli with a dry run first, then ask me to quit Claude Desktop before writing the Desktop Code index.
 ```
+
+## Optional Local Account Reset
+
+When you explicitly want to clear the old local account before signing in again,
+use the separate [local account cleanup module](references/local-account-cleanup.md).
+It prepares an identity-redacted restore package, verifies the package and live
+source, then clears only named default-profile runtime paths and selected Claude
+Keychain entries. It preserves user assets and unknown directories.
+
+```bash
+python3 scripts/claude_local_account_cleanup.py scan
+python3 scripts/claude_local_account_cleanup.py prepare --operation-dir /path/to/cleanup-runs/account-switch
+python3 scripts/claude_local_account_cleanup.py apply --operation-dir /path/to/cleanup-runs/account-switch --execute
+python3 scripts/claude_local_account_cleanup.py audit --operation-dir /path/to/cleanup-runs/account-switch
+```
+
+The module is macOS-only and requires Desktop/CLI to be stopped for preparation
+and cleanup. The operation directory must be new and outside the profile/cache
+paths. A changed account, changed transcript, damaged backup, another detected
+profile, or unresolved user-asset identity match blocks cleanup. `scan` is read-only;
+`prepare` only writes the private operation directory. `apply --execute` is the
+explicit destructive step. Restore commands never run cleanup automatically.
+
+The audit concerns the known identity markers and stated local scope. It does not
+claim forensic erasure, clear independent historical backups, inspect image pixels,
+or scan external targets of preserved personal-skill symlinks. Keychain exclusions
+and partial failures are reported. See the module guide for credential environment
+variables, shared Safe Storage, recovery from filesystem waits, and restoring after
+the new login.
 
 ## Manual Quick Start For macOS
 
@@ -498,7 +528,7 @@ Use $claude-desktop-code-session-restore to restore my previous Claude Desktop C
 Current version:
 
 ```text
-0.3.2
+0.4.0
 ```
 
 Supported and tested on:

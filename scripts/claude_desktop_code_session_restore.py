@@ -33,7 +33,7 @@ DEFAULT_STATE_ROOT = Path(
         Path.home() / ".claude-desktop-code-session-restore",
     )
 )
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 
 
 @dataclass(frozen=True)

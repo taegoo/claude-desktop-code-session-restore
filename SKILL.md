@@ -1,24 +1,30 @@
 ---
 name: claude-desktop-code-session-restore
-description: Restore Claude Desktop Code sessions across Claude accounts or user-data profiles on macOS, adopt plain Claude Code CLI JSONL sessions into Claude Desktop Code, or export a Desktop Code session to a Claude Code CLI resume command. Use when the user wants a newly logged-in Claude Desktop Code account to see previous active Code sessions, migrate or restore Claude Desktop Code session lists, make CLI-only sessions appear in Desktop Code, continue/resume a Desktop Code session in the plain Claude Code CLI or terminal, copy local Code transcripts, or inspect/repair claude-code-sessions and ~/.claude/projects. This is for Claude Desktop Code, not ordinary Claude Chat history.
+description: Restore Claude Desktop Code sessions across Claude accounts or user-data profiles on macOS, adopt plain Claude Code CLI JSONL sessions into Claude Desktop Code, or export a Desktop Code session to a Claude Code CLI resume command. Use when the user wants a newly logged-in Claude Desktop Code account to see previous active Code sessions, migrate or restore Claude Desktop Code session lists, make CLI-only sessions appear in Desktop Code, continue/resume a Desktop Code session in the plain Claude Code CLI or terminal, copy local Code transcripts, or inspect/repair claude-code-sessions and ~/.claude/projects. Also use the optional cleanup module when the user explicitly requests resetting old local Claude account state before switching accounts. This is for Claude Desktop Code, not ordinary Claude Chat history.
 ---
 
 # Claude Desktop Code Session Restore
 
 ## Purpose
 
-Use this skill to make Claude Desktop's Code tab show prior local Code sessions after switching Claude accounts/user-data profiles on macOS, to make plain Claude Code CLI sessions appear in Desktop Code, or to export a Desktop Code session back to a Claude Code CLI resume command. The workflow only touches Code session metadata and local transcripts.
+Use this skill to make Claude Desktop's Code tab show prior local Code sessions after switching Claude accounts/user-data profiles on macOS, to make plain Claude Code CLI sessions appear in Desktop Code, or to export a Desktop Code session back to a Claude Code CLI resume command. The restore workflows touch Code session metadata and local transcripts. An explicitly requested local-account reset uses the separate cleanup module below.
 
 This release is macOS-only. If the user is not on macOS, do not run restore commands unless they explicitly accept unsupported experimental use with explicit paths.
 
 Resolve the commands below relative to this skill's directory (the repository root), not the caller's working directory. A repository symlink keeps these instructions, the script, and agent metadata on the same version.
 
-Never copy or modify Claude Desktop login state:
+Restore/adoption/export commands must not copy or modify Claude Desktop login state. The optional cleanup module may delete it only when the user has explicitly requested a local-account reset:
 
 - Do not copy `Cookies`, `Local Storage`, `IndexedDB`, `Session Storage`, `config.json`, or OAuth/token files.
 - Do not claim this migrates ordinary Claude Chat history.
 - Do not treat live background processes as migrated; only the Code transcript and session index are bridged.
 - Do not paste real account IDs, workspace IDs, `local_*.json` names, `cliSessionId` values, transcript text, or private `/Users/<name>/...` paths into public output.
+
+## Optional Local Account Cleanup
+
+For an explicit request to remove old local account credentials, login state, user/machine identifiers, caches or logs before switching accounts, read [references/local-account-cleanup.md](references/local-account-cleanup.md). It documents the `scan → prepare → apply → audit` module in `scripts/claude_local_account_cleanup.py`, its verified identity-redacted backup, preservation rules, Keychain scope, partial-failure handling, and the new-login handoff.
+
+An ordinary session restore does not invoke cleanup. The user's existing authorization for a reset remains sufficient across its preparation and execution steps. Report the audited scope and known-marker results; do not claim whole-machine forensic erasure.
 
 ## macOS Storage Model
 

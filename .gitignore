@@ -16,3 +16,13 @@ pre-switch-backups/
 backups/
 projects/
 claude-code-sessions/
+
+# Private account-cleanup operations; never publish identity baselines or backups.
+cleanup-runs/
+.claude-account-cleanup/
+private-state.json
+prepare-report.json
+cleanup-report.json
+failure-report.json
+restore.tar.gz
+restore.partial.tar.gz
