@@ -11,6 +11,8 @@ Use this skill to make Claude Desktop's Code tab show prior local Code sessions 
 
 This release is macOS-only. If the user is not on macOS, do not run restore commands unless they explicitly accept unsupported experimental use with explicit paths.
 
+Resolve the commands below relative to this skill's directory (the repository root), not the caller's working directory. A repository symlink keeps these instructions, the script, and agent metadata on the same version.
+
 Never copy or modify Claude Desktop login state:
 
 - Do not copy `Cookies`, `Local Storage`, `IndexedDB`, `Session Storage`, `config.json`, or OAuth/token files.
@@ -136,10 +138,14 @@ python3 scripts/claude_desktop_code_session_restore.py register-profile \
 
 - Default import is active sessions only: `isArchived != true`.
 - The script creates a backup of the target Code session index before copying.
-- `sync`, `snapshot`, and real `adopt-cli` writes abort if the Claude Desktop main process is running; only use `--ignore-running` after checking that the process is not actively writing session metadata. `adopt-cli --dry-run` is read-only.
+- `sync`, `snapshot`, and real `adopt-cli` writes abort if the Claude Desktop or Claude Code CLI writer is running; only use `--ignore-running` after checking that the process is not actively writing session metadata. `sync --dry-run` and `adopt-cli --dry-run` are read-only.
 - Existing target files are not overwritten unless `--overwrite-index` or `--overwrite-transcript` is explicitly passed.
 - If a transcript is missing, the corresponding session is skipped unless `--allow-missing-transcript` is passed.
 - Prefer `--dry-run` first when using non-default profile paths.
+- Do not guess an ambiguous target from directory modification time; resolve the intended account/workspace and pass `--target-index`.
+- Snapshots are staged and hash-verified before publication/registration. `--force` retains the previous snapshot until and after successful replacement.
+- Adoption inherits only model/effort defaults, not template session pointers, fork history, SSH/worktree state, or permission grants.
+- Inspect command exit codes as well as summaries. `sync` returns nonzero for failed/conflicting candidates; routine duplicates, archived filtering and target deletion markers are nonfatal.
 
 ## Commands
 
@@ -148,7 +154,8 @@ python3 scripts/claude_desktop_code_session_restore.py register-profile \
 - `sync`: copy active source `local_*.json` session indexes into the current target account and copy matching transcripts when needed.
 - `adopt-cli --session <cliSessionId>`: create a Desktop `local_*.json` index for a plain Claude Code CLI JSONL transcript.
 - `export-cli --title <substring> | --session <id> | --all`: print the `claude --resume <cliSessionId>` command to continue a Desktop Code session in the CLI; read-only unless `--to-config-dir` is passed.
-- `verify`: check that target session indexes have matching nonempty `.jsonl` transcripts.
+- `verify`: validate canonical index filenames, unique Desktop/CLI identities, and valid target-local transcripts containing the expected session ID. Source backups never count as restored target data.
+- `verify-snapshot <snapshot-directory>`: verify every saved payload file against its SHA-256 manifest.
 - `self-test`: run an isolated temp-directory migration test without touching real Claude data.
 
 ## Troubleshooting

@@ -6,10 +6,12 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,7 +33,7 @@ DEFAULT_STATE_ROOT = Path(
         Path.home() / ".claude-desktop-code-session-restore",
     )
 )
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 
 @dataclass(frozen=True)
@@ -101,7 +103,7 @@ def expand_path(raw: str | os.PathLike[str]) -> Path:
 
 
 def stamp() -> str:
-    return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
 
 def timestamp_to_ms(value: object, fallback: int) -> int:
@@ -174,9 +176,29 @@ def load_json(path: Path) -> dict:
 
 def save_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(value, f, indent=2, sort_keys=True)
-        f.write("\n")
+    fd, raw = tempfile.mkstemp(prefix=".restore-", dir=path.parent)
+    temporary = Path(raw)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def copy_file_atomic(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(prefix=".restore-", dir=destination.parent)
+    os.close(fd)
+    temporary = Path(raw)
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def bridge_config_path(bridge_root: Path) -> Path:
@@ -219,7 +241,7 @@ def register_profile(args: argparse.Namespace) -> int:
 
 
 def claude_processes() -> list[str]:
-    """Best-effort detection of a live Claude Desktop main process.
+    """Detect Desktop and CLI writers without reading or printing their arguments.
 
     Crashpad helpers are intentionally ignored; they can linger after quit and do
     not write Code session metadata.
@@ -227,19 +249,25 @@ def claude_processes() -> list[str]:
     if sys.platform == "darwin":
         try:
             result = subprocess.run(
-                ["pgrep", "-fl", "Claude.app/Contents/MacOS/Claude"],
+                ["ps", "-axo", "pid=,comm="],
                 check=False,
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-        except OSError:
-            return []
-        return [
-            line
-            for line in result.stdout.splitlines()
-            if "chrome_crashpad_handler" not in line and "pgrep -fl" not in line
-        ]
+        except OSError as exc:
+            raise SystemExit("Unable to check running Claude processes.") from exc
+        if result.returncode:
+            raise SystemExit("Unable to check running Claude processes.")
+        processes = []
+        for line in result.stdout.splitlines():
+            parts = line.strip().split(maxsplit=1)
+            if len(parts) != 2:
+                continue
+            pid, command = parts
+            if Path(command).name.lower() == "claude" or "/claude/versions/" in command:
+                processes.append(f"PID {pid}: Claude Desktop/Code")
+        return processes
     if os.name == "nt":
         try:
             result = subprocess.run(
@@ -260,7 +288,7 @@ def assert_claude_not_running(ignore_running: bool) -> None:
     if not processes:
         return
     msg = (
-        "Claude Desktop appears to be running. Fully quit it before modifying "
+        "Claude Desktop or Claude Code appears to be running. Fully quit it before modifying "
         "Code session metadata, or pass --ignore-running if you know this is safe.\n"
         + "\n".join(f"  {line}" for line in processes)
     )
@@ -290,15 +318,18 @@ def workspace_from_bridge_state(app_support_dir: Path, account_id: str) -> str |
         data = load_json(path)
     except Exception:
         return None
+    matches = set()
     for key in data:
         if not isinstance(key, str) or ":" not in key:
             continue
         left, right = key.split(":", 1)
         if right == account_id:
-            return left
+            matches.add(left)
         if left == account_id:
-            return right
-    return None
+            matches.add(right)
+    if len(matches) > 1:
+        raise SystemExit("Multiple target workspaces in bridge state; pass --target-index explicitly.")
+    return next(iter(matches), None)
 
 
 def discover_index_dirs(app_support_dirs: list[Path]) -> list[IndexDir]:
@@ -325,15 +356,11 @@ def discover_index_dirs(app_support_dirs: list[Path]) -> list[IndexDir]:
     return out
 
 
-def newest_index_dir(index_dirs: list[IndexDir]) -> IndexDir | None:
-    if not index_dirs:
-        return None
-    return max(index_dirs, key=lambda d: d.path.stat().st_mtime)
-
-
 def detect_target_index(args: argparse.Namespace, app_support_dir: Path) -> IndexDir:
     if args.target_index:
         target = expand_path(args.target_index)
+        if not target.is_dir():
+            raise SystemExit("Explicit target index must be an existing directory.")
         parts = target.parts
         account_id = parts[-2] if len(parts) >= 2 else "unknown-account"
         workspace_id = parts[-1] if len(parts) >= 1 else "unknown-workspace"
@@ -346,20 +373,24 @@ def detect_target_index(args: argparse.Namespace, app_support_dir: Path) -> Inde
         account_dir = root / account_id
         if not workspace_id and account_dir.exists():
             children = [p for p in account_dir.iterdir() if p.is_dir()]
-            if children:
-                workspace_id = max(children, key=lambda p: p.stat().st_mtime).name
-        if workspace_id:
+            if len(children) > 1:
+                raise SystemExit("Multiple target workspaces; pass --target-index explicitly.")
+            if len(children) == 1:
+                workspace_id = children[0].name
+        if workspace_id and (root / account_id / workspace_id).is_dir():
             return IndexDir(
                 account_id=account_id,
                 workspace_id=workspace_id,
                 path=root / account_id / workspace_id,
                 source=str(app_support_dir),
             )
+        raise SystemExit("Current account has no initialized Code index; create a blank Code session first.")
 
     index_dirs = discover_index_dirs([app_support_dir])
-    newest = newest_index_dir(index_dirs)
-    if newest:
-        return newest
+    if len(index_dirs) == 1:
+        return index_dirs[0]
+    if len(index_dirs) > 1:
+        raise SystemExit("Target account/workspace is ambiguous; pass --target-index explicitly.")
 
     raise SystemExit(
         "No target Claude Code session index found. Log in to the target account, "
@@ -403,13 +434,15 @@ def collect_project_roots(args: argparse.Namespace, target_config: Path) -> list
     return deduped
 
 
-def load_sessions(index_dirs: list[IndexDir], include_archived: bool) -> list[SessionRecord]:
+def load_sessions(index_dirs: list[IndexDir], include_archived: bool, strict: bool = False) -> list[SessionRecord]:
     sessions: list[SessionRecord] = []
     for index_dir in index_dirs:
         for path in sorted(index_dir.path.glob("local_*.json")):
             try:
                 data = load_json(path)
             except Exception as exc:
+                if strict:
+                    raise SystemExit(f"Invalid index JSON: {path}") from exc
                 print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
                 continue
             record = SessionRecord(index_dir=index_dir, path=path, data=data)
@@ -425,9 +458,69 @@ def build_transcript_map(project_roots: list[Path]) -> dict[str, Path]:
     for root in project_roots:
         if not root.exists():
             continue
-        for path in root.rglob("*.jsonl"):
-            by_id.setdefault(path.stem, path)
+        local: dict[str, Path] = {}
+        # Nested subagent logs are not standalone resumable conversations.
+        for path in sorted(root.glob("*/*.jsonl")):
+            if path.stem in local and not same_file_content(local[path.stem], path):
+                raise SystemExit(f"Conflicting transcript copies within one projects root: {path.stem}")
+            local.setdefault(path.stem, path)
+        for session_id, path in local.items():
+            by_id.setdefault(session_id, path)
     return by_id
+
+
+def index_problems(sessions: list[SessionRecord], canonical: bool = True) -> list[str]:
+    problems = []
+    seen_ids: set[str] = set()
+    seen_cli: set[str] = set()
+    for record in sessions:
+        sid = record.data.get("sessionId")
+        cli = record.data.get("cliSessionId")
+        if not isinstance(sid, str) or not re.fullmatch(r"local_[A-Za-z0-9_-]+", sid):
+            problems.append("invalid-session-id")
+        elif canonical and record.path.stem != sid:
+            problems.append("filename-session-id-mismatch")
+        if not isinstance(cli, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", cli):
+            problems.append("invalid-cli-session-id")
+        if canonical:
+            if isinstance(sid, str) and sid in seen_ids:
+                problems.append("duplicate-session-id")
+            if isinstance(cli, str) and cli in seen_cli:
+                problems.append("duplicate-cli-session-id")
+        if isinstance(sid, str):
+            seen_ids.add(sid)
+        if isinstance(cli, str):
+            seen_cli.add(cli)
+    return problems
+
+
+def transcript_problem(path: Path, cli_id: str) -> str | None:
+    if path.stat().st_size == 0:
+        return "empty"
+    own_id = False
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    return "invalid-jsonl"
+                own_id = own_id or item.get("sessionId") == cli_id
+    except (ValueError, OSError):
+        return "invalid-jsonl"
+    # Forks may legitimately contain parent-session history as well.
+    return None if own_id else "transcript-session-id-mismatch"
+
+
+def refresh_archive_cache(target: IndexDir) -> None:
+    cache = target.path / "archived-sessions.idx"
+    if not cache.exists():
+        return
+    data = load_json(cache)
+    if data.get("v") == 1 and isinstance(data.get("archived"), list):
+        data["archived"] = sorted(s.session_id for s in load_sessions([target], True, strict=True) if s.is_archived)
+        save_json(cache, data)
 
 
 def parse_cli_transcript(path: Path) -> CliTranscript | None:
@@ -499,10 +592,10 @@ def backup_target_index(target: IndexDir, bridge_root: Path, dry_run: bool) -> P
 
 
 def copy_index_file(record: SessionRecord, target: IndexDir, args: argparse.Namespace) -> str:
-    dest = target.path / record.path.name
+    dest = target.path / f"{record.session_id}.json"
     existed_before = dest.exists()
     if dest.exists():
-        if same_file_content(record.path, dest):
+        if record.data == load_json(dest):
             return "index-exists-identical"
         if not args.overwrite_index:
             return "index-conflict"
@@ -511,7 +604,7 @@ def copy_index_file(record: SessionRecord, target: IndexDir, args: argparse.Name
         print(f"dry-run: would {action} index {record.path} -> {dest}")
         return "index-copied"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(record.path, dest)
+    save_json(dest, record.data)
     return "index-overwritten" if existed_before else "index-copied"
 
 
@@ -528,6 +621,9 @@ def copy_transcript(
     src = transcript_map.get(cli_id)
     if not src:
         return "transcript-missing"
+    problem = transcript_problem(src, cli_id)
+    if problem:
+        return problem
 
     source_root = next((root for root in project_roots if root.exists() and path_is_relative_to(src, root)), None)
     rel = safe_rel(src, source_root) if source_root else Path(src.name)
@@ -546,7 +642,7 @@ def copy_transcript(
         return "transcript-copied"
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dest)
+    copy_file_atomic(src, dest)
     return "transcript-overwritten" if existed_before else "transcript-copied"
 
 
@@ -563,7 +659,11 @@ def newest_template_record(target: IndexDir) -> SessionRecord:
 def build_desktop_index_from_cli(transcript: CliTranscript, template: SessionRecord) -> tuple[str, dict]:
     local_session_id = f"local_{uuid.uuid4()}"
     cwd = transcript.cwd or str(Path.home())
-    record = dict(template.data)
+    # Desktop adds new per-session fields over time. An allowlist prevents
+    # assistant pointers, fork lineage, worktree/SSH state, and unavailable flags
+    # from accidentally linking an adopted conversation to its template.
+    record = {key: template.data[key] for key in ("model", "effort") if key in template.data}
+    record["permissionMode"] = "ask"
     record.update(
         {
             "sessionId": local_session_id,
@@ -580,18 +680,6 @@ def build_desktop_index_from_cli(transcript: CliTranscript, template: SessionRec
         }
     )
 
-    # These fields are specific to the template session itself — scheduled/running
-    # task state, per-session permission grants, and MCP tool enablement — and
-    # must not be inherited when adopting a plain CLI transcript.
-    for key in (
-        "scheduledTaskId",
-        "planPath",
-        "sessionPermissionUpdates",
-        "alwaysAllowedReasons",
-        "enabledMcpTools",
-        "remoteMcpServersConfig",
-    ):
-        record.pop(key, None)
     return local_session_id, record
 
 
@@ -623,7 +711,7 @@ def copy_cli_transcript_to_target(
         return "transcript-copied"
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(transcript.path, dest)
+    copy_file_atomic(transcript.path, dest)
     return "transcript-overwritten" if existed_before else "transcript-copied"
 
 
@@ -695,6 +783,8 @@ def snapshot(args: argparse.Namespace) -> int:
     target_config = expand_path(args.target_claude_config_dir)
     bridge_root = expand_path(args.bridge_root)
     name = args.name or f"profile-{stamp()}"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise SystemExit("Snapshot name must be a single safe directory name.")
     dest = bridge_root / "pre-switch-backups" / name
     if dest.exists() and not args.force:
         raise SystemExit(f"snapshot destination exists: {dest} (pass --force to overwrite)")
@@ -705,6 +795,9 @@ def snapshot(args: argparse.Namespace) -> int:
         raise SystemExit(f"missing Code session index: {sessions_src}")
     if not projects_src.exists():
         raise SystemExit(f"missing Claude projects transcript directory: {projects_src}")
+    for source in (sessions_src, projects_src):
+        if path_is_relative_to(dest, source) or path_is_relative_to(source, dest):
+            raise SystemExit("Snapshot destination and source must not contain one another.")
 
     if args.dry_run:
         print(f"dry-run: would snapshot {sessions_src} -> {dest / 'claude-code-sessions'}")
@@ -713,12 +806,36 @@ def snapshot(args: argparse.Namespace) -> int:
             print(f"dry-run: would register profile {name}")
         return 0
 
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(sessions_src, dest / "claude-code-sessions")
-    shutil.copytree(projects_src, dest / "projects")
+    sources = {"claude-code-sessions": sessions_src, "projects": projects_src}
+    before = inventory(sources)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=dest.parent) as raw_stage:
+        stage = Path(raw_stage) / "payload"
+        stage.mkdir(mode=0o700)
+        for label, source in sources.items():
+            shutil.copytree(source, stage / label)
+        copied = inventory({label: stage / label for label in sources})
+        after = inventory(sources)
+        if before != after or before != copied:
+            raise SystemExit("Snapshot source changed or copied data failed SHA-256 verification; retry while Claude is stopped.")
+        save_json(stage / "manifest.json", {
+            "format_version": 1, "tool_version": VERSION,
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "files": copied,
+        })
+        previous = None
+        if dest.exists():
+            previous = dest.with_name(f"{name}.previous-{stamp()}")
+            dest.rename(previous)
+        try:
+            stage.rename(dest)
+        except BaseException:
+            if previous:
+                previous.rename(dest)
+            raise
+        if previous:
+            print(f"previous snapshot retained: {previous}")
     print(f"snapshot: {dest}")
+    print(f"snapshot verified: files={len(copied)} bytes={sum(v['size'] for v in copied.values())}")
 
     if args.register:
         cfg = bridge_config_path(bridge_root)
@@ -733,20 +850,65 @@ def snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def inventory(roots: dict[str, Path]) -> dict:
+    files = {}
+    for label, root in roots.items():
+        if not root.is_dir() or root.is_symlink():
+            raise SystemExit(f"Missing or symlinked snapshot root: {label}")
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink():
+                raise SystemExit("Snapshot refuses symlinks; inspect the source before backing up.")
+            if path.is_dir():
+                continue
+            if not path.is_file():
+                raise SystemExit("Snapshot contains a non-regular file.")
+            stat = path.stat()
+            digest = sha256(path)
+            if (stat.st_size, stat.st_mtime_ns) != (path.stat().st_size, path.stat().st_mtime_ns):
+                raise SystemExit("Source file changed while hashing; retry while Claude is stopped.")
+            files[f"{label}/{path.relative_to(root).as_posix()}"] = {"size": stat.st_size, "sha256": digest}
+    return files
+
+
+def verify_snapshot(args: argparse.Namespace) -> int:
+    snapshot_dir = expand_path(args.snapshot)
+    try:
+        manifest = load_json(snapshot_dir / "manifest.json")
+        actual = inventory({label: snapshot_dir / label for label in ("claude-code-sessions", "projects")})
+        if manifest.get("format_version") != 1 or manifest.get("files") != actual:
+            print("snapshot verification failed: missing, extra, or changed files")
+            return 1
+    except (OSError, ValueError, SystemExit):
+        print("snapshot verification failed: invalid manifest or payload")
+        return 1
+    print(f"snapshot verified: files={len(actual)} bytes={sum(v['size'] for v in actual.values())}")
+    return 0
+
+
 def verify(args: argparse.Namespace) -> int:
     target_app = expand_path(args.target_app_support_dir)
     target_config = expand_path(args.target_claude_config_dir)
     target = detect_target_index(args, target_app)
-    project_roots = collect_project_roots(args, target_config)
-    sessions = load_sessions([target], include_archived=True)
+    # A backup/source file does not prove the target can resume the session.
+    try:
+        all_sessions = load_sessions([target], include_archived=True, strict=True)
+        transcript_map = build_transcript_map([target_config / "projects"])
+    except SystemExit as exc:
+        print(f"verification failed: {exc}")
+        return 1
+    structural = index_problems(all_sessions)
+    sessions = all_sessions
     if args.session:
         sessions = [s for s in sessions if s.session_id == args.session or s.cli_session_id == args.session]
-    transcript_map = build_transcript_map(project_roots)
+        if not sessions:
+            print("verification failed: requested session not found")
+            return 1
 
     ok = 0
     missing_cli = 0
     missing_transcript = 0
     stale = 0
+    invalid = 0
     for record in sessions:
         cli_id = record.cli_session_id
         if not cli_id:
@@ -762,17 +924,25 @@ def verify(args: argparse.Namespace) -> int:
             stale += 1
             print(f"empty transcript: {transcript}")
             continue
+        problem = transcript_problem(transcript, cli_id)
+        if problem:
+            invalid += 1
+            print(f"{problem}: {record.path}")
+            continue
         ok += 1
 
     total = len(sessions)
-    print(f"verified sessions: total={total} ok={ok} missing-cli={missing_cli} missing-transcript={missing_transcript} empty={stale}")
-    if missing_cli or missing_transcript or stale:
+    print(f"verified sessions: total={total} ok={ok} missing-cli={missing_cli} missing-transcript={missing_transcript} empty={stale} invalid-transcript={invalid} index-errors={len(structural)}")
+    for problem in sorted(set(structural)):
+        print(f"index error: {problem}")
+    if missing_cli or missing_transcript or stale or invalid or structural:
         return 1
     return 0
 
 
 def sync(args: argparse.Namespace) -> int:
-    assert_claude_not_running(args.ignore_running)
+    if not args.dry_run:
+        assert_claude_not_running(args.ignore_running)
     target_app = expand_path(args.target_app_support_dir)
     target_config = expand_path(args.target_claude_config_dir)
     target_projects = target_config / "projects"
@@ -781,11 +951,28 @@ def sync(args: argparse.Namespace) -> int:
     project_roots = collect_project_roots(args, target_config)
     index_dirs = discover_index_dirs(app_dirs)
     source_dirs = [d for d in index_dirs if d.path.resolve() != target.path.resolve()]
-    sessions = load_sessions(source_dirs, include_archived=args.include_archived)
+    # Keep archived versions during deduplication so an older active snapshot
+    # cannot resurrect a newer archived session.
+    sessions = load_sessions(source_dirs, include_archived=True, strict=True)
     if args.session:
         sessions = [s for s in sessions if s.session_id == args.session or s.cli_session_id == args.session]
-    transcript_map = build_transcript_map(project_roots)
-    target_session_ids = {s.session_id for s in load_sessions([target], include_archived=True)}
+    if args.session and not sessions:
+        print("sync failed: requested session not found")
+        return 1
+    target_sessions = load_sessions([target], include_archived=True, strict=True)
+    problems = index_problems(target_sessions) + index_problems(sessions, canonical=False)
+    identities: dict[str, str | None] = {}
+    for record in target_sessions + sessions:
+        if record.session_id in identities and identities[record.session_id] != record.cli_session_id:
+            problems.append("session-id-points-to-different-transcripts")
+        identities[record.session_id] = record.cli_session_id
+    if problems:
+        print(f"sync failed: inconsistent index identities: {', '.join(sorted(set(problems)))}")
+        return 1
+    root_maps = {root: build_transcript_map([root]) for root in project_roots}
+    profiles = [] if args.no_registered_profiles else load_registered_profiles(expand_path(args.bridge_root))
+    target_by_id = {s.session_id: s for s in target_sessions}
+    target_cli_ids = {s.cli_session_id: s.session_id for s in target_sessions}
 
     print(f"target index: {target.path}")
     print(f"target projects: {target_projects}")
@@ -800,27 +987,68 @@ def sync(args: argparse.Namespace) -> int:
     already_present = 0
     skipped: dict[str, int] = {}
     seen_session_ids: set[str] = set()
+    seen_cli_ids: set[str] = set()
+    failures = 0
 
     for record in sessions:
-        if record.session_id in target_session_ids:
-            already_present += 1
-            continue
         if record.session_id in seen_session_ids:
             skipped["duplicate-session-id"] = skipped.get("duplicate-session-id", 0) + 1
             continue
         seen_session_ids.add(record.session_id)
+        if record.is_archived and not args.include_archived:
+            continue
+        cli_id = record.cli_session_id
+        if cli_id in seen_cli_ids or (cli_id in target_cli_ids and target_cli_ids[cli_id] != record.session_id):
+            skipped["duplicate-cli-session-id"] = skipped.get("duplicate-cli-session-id", 0) + 1
+            continue
+        if (target.path / f"deleted_{record.session_id[len('local_'):]}").exists():
+            skipped["deleted-in-target"] = skipped.get("deleted-in-target", 0) + 1
+            continue
+
+        # Bind registered snapshots to their own transcript roots. An unrelated
+        # older registered backup must not win merely because it was listed first.
+        source_app = expand_path(record.index_dir.source)
+        preferred = [p.claude_config_dir / "projects" for p in profiles
+                     if p.app_support_dir == source_app and p.claude_config_dir]
+        if source_app == target_app:
+            preferred = [target_projects]
+        elif not preferred:
+            preferred = [expand_path(raw) / "projects" for raw in args.source_claude_config_dir]
+        if not preferred:
+            preferred = project_roots
+        choices = [root_maps[root][cli_id] for root in preferred if root in root_maps and cli_id in root_maps[root]]
+        if len(choices) > 1 and any(not same_file_content(choices[0], p) for p in choices[1:]):
+            skipped["ambiguous-source-transcript"] = skipped.get("ambiguous-source-transcript", 0) + 1
+            failures += 1
+            continue
+        if not choices and cli_id in root_maps.get(target_projects, {}):
+            choices = [root_maps[target_projects][cli_id]]
+        transcript_map = {cli_id: choices[0]} if choices else {}
 
         transcript_status = copy_transcript(record, transcript_map, project_roots, target_projects, args)
-        if transcript_status in {"transcript-missing", "no-cli-session-id", "transcript-conflict"} and not args.allow_missing_transcript:
+        valid_statuses = {"transcript-copied", "transcript-overwritten", "transcript-exists-identical"}
+        allow_missing = args.allow_missing_transcript and transcript_status == "transcript-missing"
+        if transcript_status not in valid_statuses and not allow_missing:
             skipped[transcript_status] = skipped.get(transcript_status, 0) + 1
+            failures += 1
+            continue
+
+        seen_cli_ids.add(cli_id)
+        if record.session_id in target_by_id and not args.overwrite_index:
+            already_present += 1
             continue
 
         index_status = copy_index_file(record, target, args)
         if index_status == "index-conflict":
             skipped[index_status] = skipped.get(index_status, 0) + 1
+            failures += 1
             continue
 
         imported += 1
+        target_cli_ids[cli_id] = record.session_id
+
+    if imported and not args.dry_run:
+        refresh_archive_cache(target)
 
     print(f"imported sessions: {imported}")
     if already_present:
@@ -833,7 +1061,7 @@ def sync(args: argparse.Namespace) -> int:
         print("dry-run complete; no files were changed")
     else:
         print("sync complete; restart Claude Desktop before checking the Code tab")
-    return 0
+    return 1 if failures else 0
 
 
 def adopt_cli(args: argparse.Namespace) -> int:
@@ -848,7 +1076,9 @@ def adopt_cli(args: argparse.Namespace) -> int:
     target = detect_target_index(args, target_app)
     project_roots = collect_project_roots(args, target_config)
     transcript_map = build_transcript_map(project_roots)
-    target_sessions = load_sessions([target], include_archived=True)
+    target_sessions = load_sessions([target], include_archived=True, strict=True)
+    if index_problems(target_sessions):
+        raise SystemExit("Target index has inconsistent identities; repair it before adopting CLI sessions.")
     target_cli_ids = {s.cli_session_id for s in target_sessions if s.cli_session_id}
     template = newest_template_record(target)
 
@@ -858,7 +1088,8 @@ def adopt_cli(args: argparse.Namespace) -> int:
         candidates = [(session_id, transcript_map[session_id]) for session_id in requested if session_id in transcript_map]
     else:
         missing = []
-        candidates = sorted(transcript_map.items(), key=lambda item: item[1].stat().st_mtime, reverse=True)
+        candidates = sorted(((sid, path) for sid, path in transcript_map.items() if sid not in target_cli_ids),
+                            key=lambda item: item[1].stat().st_mtime, reverse=True)
         if args.limit:
             candidates = candidates[: args.limit]
 
@@ -883,6 +1114,11 @@ def adopt_cli(args: argparse.Namespace) -> int:
             already_indexed += 1
             continue
 
+        problem = transcript_problem(path, cli_id)
+        if problem:
+            skipped[problem] = skipped.get(problem, 0) + 1
+            continue
+
         transcript = parse_cli_transcript(path)
         if transcript is None:
             skipped["empty-or-unreadable-transcript"] = skipped.get("empty-or-unreadable-transcript", 0) + 1
@@ -902,6 +1138,8 @@ def adopt_cli(args: argparse.Namespace) -> int:
             target_cli_ids.add(cli_id)
 
     print(f"adopted cli sessions: {adopted}")
+    if adopted and not args.dry_run:
+        refresh_archive_cache(target)
     if already_indexed:
         print(f"already indexed in target: {already_indexed}")
     if skipped:
@@ -913,7 +1151,7 @@ def adopt_cli(args: argparse.Namespace) -> int:
     else:
         print("adopt-cli complete; restart Claude Desktop before checking the Code tab")
 
-    return 1 if missing else 0
+    return 1 if missing or skipped else 0
 
 
 def copy_transcript_to_config(
@@ -944,7 +1182,7 @@ def copy_transcript_to_config(
         return "transcript-copied"
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(transcript_path, dest)
+    copy_file_atomic(transcript_path, dest)
     return "transcript-overwritten" if existed_before else "transcript-copied"
 
 
@@ -1330,6 +1568,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_snapshot.add_argument("--force", action="store_true")
     p_snapshot.add_argument("--ignore-running", action="store_true")
     p_snapshot.set_defaults(func=snapshot)
+
+    p_verify_snapshot = sub.add_parser("verify-snapshot", help="Check every snapshot file against its SHA-256 manifest.")
+    p_verify_snapshot.add_argument("snapshot", help="Snapshot directory containing manifest.json.")
+    p_verify_snapshot.set_defaults(func=verify_snapshot)
 
     p_register = sub.add_parser("register-profile", help="Remember a Claude profile as a future source.")
     p_register.add_argument("--name", required=True)

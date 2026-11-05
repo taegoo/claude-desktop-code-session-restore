@@ -255,6 +255,12 @@ The snapshot is written to:
 
 Use this before logging out of the old account.
 
+Each snapshot includes a SHA-256 `manifest.json`. The tool hashes the source before and after copying, checks every copied file, and publishes/registers the snapshot only after those inventories agree. Symlinks and destinations inside the source are refused. Check a saved snapshot again with:
+
+```bash
+python3 scripts/claude_desktop_code_session_restore.py verify-snapshot <snapshot-directory>
+```
+
 A snapshot is a full copy of `claude-code-sessions` and your entire `~/.claude/projects` directory, which can be large. If disk space is tight, check first with `du -sh ~/.claude/projects`.
 
 Useful options:
@@ -262,7 +268,7 @@ Useful options:
 - `--name <name>`: snapshot name; defaults to `profile-<timestamp>`.
 - `--register`: also register the snapshot as a future `sync` source.
 - `--dry-run`: print what would be copied without writing.
-- `--force`: overwrite an existing snapshot with the same name.
+- `--force`: replace an existing snapshot only after the new copy passes verification; retain the previous copy under a `.previous-<timestamp>` name.
 - `--ignore-running`: skip the Claude-Desktop-running check. Risky; see Safety Model.
 
 ### `scan`
@@ -288,7 +294,7 @@ Useful options:
 - `--session <id>`: import only this session, by Desktop `local_...` id or `cliSessionId`.
 - `--overwrite-index`: replace target `local_*.json` files whose content differs from the source.
 - `--overwrite-transcript`: replace target `.jsonl` transcripts whose content differs from the source.
-- `--allow-missing-transcript`: import an index entry even if its transcript is missing or conflicts; the target's existing transcript, if any, is kept.
+- `--allow-missing-transcript`: import an index entry even if its transcript is missing. Conflicting or invalid transcripts are still refused.
 - `--target-app-support-dir <path>` / `--target-claude-config-dir <path>`: explicit target locations.
 - `--source-app-support-dir <path>` / `--source-claude-config-dir <path>`: explicit extra sources; repeatable.
 
@@ -327,7 +333,7 @@ Useful options:
 Notes:
 
 - `adopt-cli` refuses to run without either `--session <cliSessionId>` or explicit `--all`.
-- It uses the newest target Desktop `local_*.json` as a schema template, then replaces `sessionId`, `cliSessionId`, title, cwd, timestamps, and turn count. Template-specific state — per-session permission grants, MCP tool enablement, and scheduled-task fields — is stripped, not inherited.
+- It reads the newest target Desktop entry but inherits only `model` and `effort`. It creates fresh identity, title, cwd, timestamps and turn fields, with permission mode `ask`. Conversation pointers, fork history, SSH/worktree state, permission grants and unknown future fields are not inherited.
 - It skips CLI transcripts that are already indexed in the target Desktop account.
 - It skips empty transcripts and, by default, transcripts without a `cwd` field.
 
@@ -356,7 +362,7 @@ Useful options:
 
 ### `verify`
 
-Check that target sidebar entries point to nonempty JSONL transcripts.
+Check index JSON, canonical filenames, unique Desktop and CLI identities, and valid nonempty JSONL with the expected session identity. Only transcripts actually present in the target config count; registered backups and source profiles cannot make verification pass. Fork transcripts may contain both parent and current session IDs. SSH transcripts may use an `ssh-<id>` directory instead of an encoded local cwd.
 
 ```bash
 python3 scripts/claude_desktop_code_session_restore.py verify
@@ -365,7 +371,7 @@ python3 scripts/claude_desktop_code_session_restore.py verify
 Healthy output:
 
 ```text
-verified sessions: total=12 ok=12 missing-cli=0 missing-transcript=0 empty=0
+verified sessions: total=12 ok=12 missing-cli=0 missing-transcript=0 empty=0 invalid-transcript=0 index-errors=0
 ```
 
 ### `register-profile`
@@ -391,18 +397,25 @@ python3 scripts/claude_desktop_code_session_restore.py self-test
 
 Every command exits `0` on success and `1` on a fatal abort (unsupported platform, Claude Desktop still running, no target index found). In addition:
 
-- `verify` exits `1` if any checked session lacks a `cliSessionId`, lacks a transcript, or has an empty transcript.
-- `adopt-cli` exits `1` if any requested `--session` has no matching CLI transcript.
+- `verify` exits `1` for invalid/duplicate index identities, mismatched filenames, missing/invalid transcripts, or an unmatched `--session`.
+- `verify-snapshot` exits `1` if the manifest is invalid or any payload file is missing, extra, or changed.
+- `adopt-cli` exits `1` for missing requested transcripts or failed/skipped adoption candidates.
 - `export-cli` exits `1` if any selector matched nothing, any matched session could not be resolved to a resume command, or a `--to-config-dir` copy hit a conflict.
-- `scan` and `snapshot` exit `0` once they run. `sync` also exits `0` even when sessions were skipped; check the printed `imported`/`skipped` summary.
+- `sync` exits `1` for identity conflicts, ambiguous source transcripts, missing/invalid transcripts, or copy conflicts. Expected deduplication, archived-session filtering and target deletion markers are nonfatal skips.
+- `snapshot` exits `0` only after the copied payload passes SHA-256 verification (or a successful dry run).
 
 Agents driving this tool should check both the exit code and the summary line.
 
 ## Safety Model
 
-- `snapshot`, `sync`, and real `adopt-cli` writes refuse to run while the Claude Desktop main process appears to be running. `adopt-cli --dry-run` is read-only.
+- `snapshot`, `sync`, and real `adopt-cli` writes refuse to run while Claude Desktop or a Claude Code CLI writer appears to be running. `sync --dry-run` and `adopt-cli --dry-run` are read-only.
 - `sync` and `adopt-cli` back up the target index before writing.
 - Existing target files are not overwritten unless you pass an explicit overwrite flag.
+- Imported filenames are derived from `sessionId`; both Desktop and CLI IDs are deduplicated. Conflicting identity mappings are refused.
+- Registered sources use their own transcript roots. Nested subagent logs are not treated as independent CLI conversations.
+- Ambiguous target accounts/workspaces require explicit `--target-index`; directory modification time is not used to guess.
+- Newer archived source entries and target deletion markers prevent accidental resurrection.
+- Index JSON and transcript replacements are atomic; backup directory names include microseconds.
 - Archived sessions are skipped by default.
 - Sessions with missing transcripts are skipped by default.
 - Login state is never copied.
@@ -458,6 +471,8 @@ mkdir -p ~/.codex/skills
 ln -s "$PWD" ~/.codex/skills/claude-desktop-code-session-restore
 ```
 
+If upgrading a copied `claude-code-session-bridge` installation, move that old directory outside the skills directory before creating this link. Use the repository as the single source for `SKILL.md`, scripts, and agent metadata; keeping both installations can expose stale or duplicate skills.
+
 Some Codex builds use `~/.agents/skills`:
 
 ```bash
@@ -483,7 +498,7 @@ Use $claude-desktop-code-session-restore to restore my previous Claude Desktop C
 Current version:
 
 ```text
-0.3.1
+0.3.2
 ```
 
 Supported and tested on:
@@ -514,6 +529,7 @@ Run tests:
 
 ```bash
 python3 scripts/claude_desktop_code_session_restore.py self-test
+python3 -m unittest discover -s tests -v
 python3 -B -m py_compile scripts/claude_desktop_code_session_restore.py
 ```
 
