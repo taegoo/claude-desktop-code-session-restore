@@ -1039,6 +1039,9 @@ def sync(args: argparse.Namespace) -> int:
             continue
 
         index_status = copy_index_file(record, target, args)
+        if index_status == "index-exists-identical":
+            already_present += 1
+            continue
         if index_status == "index-conflict":
             skipped[index_status] = skipped.get(index_status, 0) + 1
             failures += 1

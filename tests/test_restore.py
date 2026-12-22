@@ -127,6 +127,18 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(0, self.sync('--overwrite-index'))
         self.assertEqual('after', json.loads((self.index / 'local_one.json').read_text())['title'])
 
+    def test_overwrite_index_reports_an_identical_session_as_already_present(self):
+        self.record(self.index)
+        self.record(self.source_index)
+        self.transcript(self.config)
+        self.transcript(self.source_config)
+
+        for extra in (('--dry-run',), ()):
+            with self.subTest(extra=extra), patch('builtins.print') as reported:
+                self.assertEqual(0, self.sync('--overwrite-index', *extra))
+                reported.assert_any_call('imported sessions: 0')
+                reported.assert_any_call('already present in target: 1')
+
     def test_sync_refuses_conflicting_identity(self):
         self.record(self.source_index)
         other = self.source / 'claude-code-sessions/old/other'
