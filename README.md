@@ -4,7 +4,8 @@ Bridge Claude Desktop **Code** sessions and plain Claude Code CLI sessions on ma
 
 | Scenario | Commands |
 | --- | --- |
-| The Code sidebar lost sessions after switching Claude accounts or Desktop profiles | `snapshot --register`, then `sync` |
+| Replace the destination's Code sessions with the source's active and archived sessions | `replace --dry-run`, then `replace` |
+| Add source Code sessions after switching Claude accounts or Desktop profiles | `snapshot --register`, then `sync` |
 | Make a plain Claude Code CLI session appear in Desktop Code | `adopt-cli` |
 | Continue a Desktop Code session in the plain Claude Code CLI | `export-cli` |
 | Explicitly reset the old local account before switching accounts | Separate cleanup module: `scan`, `prepare`, `apply`, `audit` |
@@ -37,7 +38,7 @@ Typical situation:
 - The old transcripts still exist under `~/.claude/projects/`.
 - Copying `Cookies`, `IndexedDB`, or `Local Storage` would also copy login state, which is the wrong fix.
 
-This tool restores the local Code sidebar by copying or creating only the Code session index and matching JSONL transcripts.
+This tool restores the local Code sidebar through the Code session index and matching transcripts. Full replacement also copies any associated per-session data stored alongside the transcripts.
 
 ## Fastest Use: Let an AI Agent Run It
 
@@ -47,7 +48,13 @@ The intended workflow is not "manually type ten commands." The intended workflow
 2. Ask Codex, Claude Code, or another local coding agent to read `SKILL.md`.
 3. Let the agent run the restore script for you.
 
-Example prompt:
+To replace all sessions in the destination Code workspace, ask the agent:
+
+```text
+Read ./SKILL.md and replace the destination account's Claude Desktop Code sessions with the source account's active and archived sessions. Show me the dry run first. Keep the destination rollback snapshot until I confirm the Code tab looks correct and the sessions resume.
+```
+
+To add source sessions to the destination's existing sessions, ask the agent:
 
 ```text
 Read ./SKILL.md and use this repo to restore my previous Claude Desktop Code sessions into the current Claude account.
@@ -132,6 +139,14 @@ Run the self-test:
 python3 scripts/claude_desktop_code_session_restore.py self-test
 ```
 
+### Replace destination sessions
+
+If you need to capture the source before signing out, fully quit Claude Desktop and run `snapshot`. Check the saved copy with `verify-snapshot`. If the destination account has no Code workspace yet, sign in and create a blank Code session.
+
+Use the [`replace` command](#replace) to preview the changes, then fully quit Claude Desktop and Claude Code before applying. After verifying the replacement, reopen the destination account and check the Code tab and session resumption. Keep the rollback snapshot until the owner confirms the result.
+
+### Merge sessions into the destination
+
 With the old account still available, fully quit Claude Desktop and snapshot it:
 
 ```bash
@@ -157,7 +172,7 @@ python3 scripts/claude_desktop_code_session_restore.py verify
 
 Reopen Claude Desktop. Old Code sessions should now appear in the new account's Code sidebar.
 
-To adopt one plain Claude Code CLI session into Desktop Code:
+### Adopt a CLI session
 
 ```bash
 python3 scripts/claude_desktop_code_session_restore.py adopt-cli --session <cliSessionId> --dry-run
@@ -176,7 +191,9 @@ python3 scripts/claude_desktop_code_session_restore.py verify --session <cliSess
 ls -t ~/.claude/projects/<encoded-cwd>/*.jsonl | head
 ```
 
-To take one Desktop Code session into the plain Claude Code CLI, look it up by title and print the resume command:
+### Export a Desktop session to the CLI
+
+Look up the session by title and print the resume command.
 
 ```bash
 python3 scripts/claude_desktop_code_session_restore.py export-cli --title "my session title"
@@ -230,7 +247,7 @@ Copied, created, or verified:
 - `claude-code-sessions/<accountId>/<workspaceId>/local_*.json`
 - `~/.claude/projects/<encoded-cwd>/<cliSessionId>.jsonl`
 
-`sync` copies existing Desktop `local_*.json` entries from another account/profile. `adopt-cli` creates new `local_*.json` entries for CLI-only transcripts. If the CLI transcript already lives under the target `~/.claude/projects`, the transcript is not copied; the new Desktop index simply points at it.
+`replace` copies the selected source's session indexes, matching JSONL transcripts, and adjacent per-session directories where present. `sync` imports Desktop session entries from another account or profile. `adopt-cli` creates Desktop session entries for CLI-only transcripts and can point them at existing files in the target `projects/` directory.
 
 Never copied:
 
@@ -254,7 +271,7 @@ When opening an issue or sharing logs, redact:
 - project `cwd` values if the path or folder name is private
 - transcript contents from `~/.claude/projects/**/*.jsonl`
 
-`scan`, `sync --dry-run`, and `verify` may print local paths. That output is useful for debugging, but it is not automatically sanitized.
+`scan`, `replace --dry-run`, `sync --dry-run`, and `verify` may print local paths. Redact them before sharing output.
 
 ## Command Reference
 
@@ -309,9 +326,32 @@ Show detected target index, source indexes, transcript roots, and session counts
 python3 scripts/claude_desktop_code_session_restore.py scan
 ```
 
+### `replace`
+
+Replace the selected destination workspace's entire Code session set with the source's active and archived sessions. This clears the destination's old entries, archive cache, and deletion markers. The replacement preserves source session IDs, index contents, and transcript data. It reuses matching transcripts in a shared `projects/` directory and refuses to overwrite conflicting data used by other sessions.
+
+Start with explicit source and destination workspace paths under their respective `claude-code-sessions/<accountId>/<workspaceId>` trees.
+
+```bash
+python3 scripts/claude_desktop_code_session_restore.py replace --dry-run \
+  --source-index "<source-workspace-index>" \
+  --source-claude-config-dir "<source-config>" \
+  --target-app-support-dir "<destination-app-support>" \
+  --target-claude-config-dir "<destination-config>" \
+  --target-index "<destination-workspace-index>"
+```
+
+- For a source snapshot, use its workspace path for `--source-index` and the snapshot directory for `--source-claude-config-dir`. If both accounts share one live Claude configuration, the source config defaults to the destination config.
+- For a whole-account replacement, repeat `--source-index` and `--target-index` in matching order. List each destination-only workspace to clear with `--remove-target-index <path>`.
+- Use `--allow-empty-source` only when you intend to clear a workspace by replacing it with an empty one. Missing or invalid source transcripts and ambiguous paths block replacement.
+
+After reviewing the read-only plan, quit Claude Desktop and Claude Code and rerun the command without `--dry-run`. The command creates an unregistered destination rollback snapshot and verifies its SHA-256 manifest before changing live sessions. It stages and verifies the source copy, publishes it, then checks the installed data. If publication or verification fails, it attempts to restore and verify the original destination paths. If rollback cannot be verified, keep Claude closed and use the retained snapshot and its `replacement-plan.json` to identify affected paths for recovery.
+
+After `replacement verified` appears, reopen Claude Desktop in the destination account and confirm the Code tab and session resumption work. Delete the printed destination rollback snapshot separately, only after the owner explicitly confirms the result. Check that the exact snapshot path belongs to this replacement and is unregistered before deleting it.
+
 ### `sync`
 
-Copy source sessions into the current target account/profile.
+Merge source sessions into the current target account or profile.
 
 ```bash
 python3 scripts/claude_desktop_code_session_restore.py sync --dry-run
@@ -429,6 +469,7 @@ Every command exits `0` on success and `1` on a fatal abort (unsupported platfor
 
 - `verify` exits `1` for invalid/duplicate index identities, mismatched filenames, missing/invalid transcripts, or an unmatched `--session`.
 - `verify-snapshot` exits `1` if the manifest is invalid or any payload file is missing, extra, or changed.
+- `replace` exits nonzero if preflight, snapshot verification, publication, or final verification fails. Check the message for rollback status and the retained snapshot path.
 - `adopt-cli` exits `1` for missing requested transcripts or failed/skipped adoption candidates.
 - `export-cli` exits `1` if any selector matched nothing, any matched session could not be resolved to a resume command, or a `--to-config-dir` copy hit a conflict.
 - `sync` exits `1` for identity conflicts, ambiguous source transcripts, missing/invalid transcripts, or copy conflicts. Expected deduplication, archived-session filtering and target deletion markers are nonfatal skips.
@@ -438,25 +479,23 @@ Agents driving this tool should check both the exit code and the summary line.
 
 ## Safety Model
 
-- `snapshot`, `sync`, and real `adopt-cli` writes refuse to run while Claude Desktop or a Claude Code CLI writer appears to be running. `sync --dry-run` and `adopt-cli --dry-run` are read-only.
+- `replace`, `snapshot`, `sync`, and `adopt-cli` check for active Claude Desktop or Claude Code writers before writing. The `replace`, `sync`, and `adopt-cli` dry runs are read-only.
 - `sync` and `adopt-cli` back up the target index before writing.
-- Existing target files are not overwritten unless you pass an explicit overwrite flag.
+- `sync` uses explicit overwrite flags for conflicting target files. `replace` replaces the selected destination workspaces after verifying a full destination snapshot.
 - Imported filenames are derived from `sessionId`; both Desktop and CLI IDs are deduplicated. Conflicting identity mappings are refused.
 - Registered sources use their own transcript roots. Nested subagent logs are not treated as independent CLI conversations.
 - Ambiguous target accounts/workspaces require explicit `--target-index`; directory modification time is not used to guess.
-- Newer archived source entries and target deletion markers prevent accidental resurrection.
-- Index JSON and transcript replacements are atomic; backup directory names include microseconds.
-- Archived sessions are skipped by default.
-- Sessions with missing transcripts are skipped by default.
+- `sync` respects newer archived source entries and target deletion markers. It skips archived sessions and sessions with missing transcripts by default. `replace` includes archived sessions and requires valid source transcripts.
+- `sync` and `adopt-cli` publish individual index and transcript file updates atomically.
 - Login state is never copied.
 
-Backups are written under:
+Index backups from `sync` and `adopt-cli` are written under:
 
 ```text
 ~/.claude-desktop-code-session-restore/backups/
 ```
 
-Each real `sync` or `adopt-cli` run adds a new timestamped backup; nothing is pruned automatically. Old directories under `backups/` and `pre-switch-backups/` are safe to delete once you no longer need them.
+`snapshot` and `replace` write full snapshots under `pre-switch-backups/` within the same state root. Keep registered snapshots available for future restores, and follow the owner confirmation step for replacement rollback snapshots.
 
 The tool also stores registered source profiles under:
 
@@ -468,8 +507,8 @@ That file contains local paths only. It does not contain cookies, tokens, or tra
 
 ## Common Failure Points
 
-- Claude Desktop must be fully quit before `snapshot` and `sync`; otherwise Desktop can overwrite or race the local index files.
-- The new account must create one blank Code session first. This gives the script a concrete target `<accountId>/<workspaceId>` directory.
+- Fully quit Claude Desktop and stop Claude Code writers before applying `replace`, `snapshot`, or `sync`.
+- Create one blank Code session if you need to initialize the destination account. This gives the script a concrete target `<accountId>/<workspaceId>` directory.
 - If `scan` shows no source sessions, snapshot the old account before logging out, or register an old profile with explicit paths.
 - If `sync` imports zero sessions, they may already exist in the target, be archived, or be missing transcripts. Use `--include-archived` only if you intentionally want archived sessions.
 - If restored sessions appear but cannot resume, run `verify` and check for missing or empty `.jsonl` transcript files.
@@ -489,8 +528,6 @@ It cannot restore:
 - live background processes
 - old account MCP/OAuth authorizations
 - attachments or remote resources the new account cannot access
-
-It only makes the current Claude Desktop Code sidebar point at local transcripts that already exist.
 
 ## Install As A Skill
 

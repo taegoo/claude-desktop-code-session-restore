@@ -1,13 +1,13 @@
 ---
 name: claude-desktop-code-session-restore
-description: Restore Claude Desktop Code sessions across Claude accounts or user-data profiles on macOS, adopt plain Claude Code CLI JSONL sessions into Claude Desktop Code, or export a Desktop Code session to a Claude Code CLI resume command. Use when the user wants a newly logged-in Claude Desktop Code account to see previous active Code sessions, migrate or restore Claude Desktop Code session lists, make CLI-only sessions appear in Desktop Code, continue/resume a Desktop Code session in the plain Claude Code CLI or terminal, copy local Code transcripts, or inspect/repair claude-code-sessions and ~/.claude/projects. Also use the optional cleanup module when the user explicitly requests resetting old local Claude account state before switching accounts. This is for Claude Desktop Code, not ordinary Claude Chat history.
+description: Replace a destination Claude Desktop Code account's local sessions with an exact copy of the source's on macOS, or merge sessions when asked to add them to an existing account or profile. Also use to adopt plain Claude Code CLI sessions into Desktop Code, export a Desktop session to a CLI resume command, or reset old local Claude account state on explicit request. Applies to local Code indexes and transcripts.
 ---
 
 # Claude Desktop Code Session Restore
 
 ## Purpose
 
-Use this skill to make Claude Desktop's Code tab show prior local Code sessions after switching Claude accounts/user-data profiles on macOS, to make plain Claude Code CLI sessions appear in Desktop Code, or to export a Desktop Code session back to a Claude Code CLI resume command. The restore workflows touch Code session metadata and local transcripts. An explicitly requested local-account reset uses the separate cleanup module below.
+Use this skill to replace or merge local Claude Desktop Code sessions across accounts or profiles on macOS, adopt CLI sessions into Desktop Code, or export a CLI resume command. An explicitly requested local-account reset uses the separate cleanup module below.
 
 This release is macOS-only. If the user is not on macOS, do not run restore commands unless they explicitly accept unsupported experimental use with explicit paths.
 
@@ -38,7 +38,32 @@ The `local_*.json` files make sessions appear in the Code tab. The `.jsonl` file
 
 For CLI-only sessions, the transcript already exists but no Desktop `local_*.json` points at it. Use `adopt-cli` to create that Desktop sidebar entry from the current target account's own newest index template.
 
-## Default Workflow
+## Replace Destination Sessions
+
+Use this workflow for an authorized full replacement. The destination's active and archived Code sessions must match the selected source, including session IDs, archive status, metadata, and transcript contents. Remove every destination-only session from the destination Code tab, including any blank setup session.
+
+Resolve both accounts, workspace paths, and Claude config directories. If the destination account needs initialization, have the owner sign in, open the Code tab, and create a blank session. If you need to capture the source before switching accounts, take and verify a separate source snapshot. Pass its workspace under `claude-code-sessions/` and the snapshot directory as the source config.
+
+1. **Preview the replacement.** Pass the exact source and destination workspace paths. For a whole-account replacement, repeat `--source-index` and `--target-index` in matching order and pass each destination-only workspace with `--remove-target-index`. Use `--allow-empty-source` only for an intentionally empty source. Resolve incomplete source data or shared-transcript conflicts before applying.
+
+   ```bash
+   python3 scripts/claude_desktop_code_session_restore.py replace --dry-run \
+     --source-index "<source-workspace-index>" \
+     --source-claude-config-dir "<source-config>" \
+     --target-app-support-dir "<destination-app-support>" \
+     --target-claude-config-dir "<destination-config>" \
+     --target-index "<destination-workspace-index>"
+   ```
+
+2. **Back up and replace the destination.** Fully quit Claude Desktop and stop Claude Code writers. Rerun the approved command without `--dry-run`. It creates an unregistered destination snapshot and verifies its SHA-256 manifest before clearing the destination workspace directories. It then installs the staged source indexes and matching transcripts, including archived sessions and any adjacent per-session data. For a shared `projects` directory, pass the same config for both sides. `replace` preserves the shared transcripts and clears the selected destination indexes.
+
+3. **Check the result.** Wait for `replacement verified` and record the printed rollback snapshot path. The command compares live workspace and transcript data against the staged source and verifies the original destination paths if it rolls back a failed publication. If automatic rollback cannot be verified, keep Claude closed and use the verified snapshot and its `replacement-plan.json` to identify the affected paths for recovery.
+
+4. **Delete the rollback snapshot after owner confirmation.** Reopen Claude Desktop in the destination account and have the owner check the Code tab and resume sessions. Keep the rollback snapshot until the owner explicitly confirms the destination is correct. After confirmation, check that the printed snapshot path belongs to this migration and is unregistered. Delete that destination rollback snapshot as a separate action, then confirm its path is absent. Preserve source snapshots and backups from other migrations.
+
+## Merge Sessions
+
+Use this workflow when the owner asks to add source sessions to the destination's existing sessions.
 
 1. With the old account still available, ask the user to fully quit Claude Desktop, then snapshot and register the current local Code state:
 
@@ -109,7 +134,7 @@ python3 scripts/claude_desktop_code_session_restore.py export-cli --session <cli
 
 To move the session into a different CLI config dir (a separate `CLAUDE_CONFIG_DIR`/profile) rather than the current `~/.claude`, add `--to-config-dir <path>`; dry-run first. The printed command is then prefixed with `CLAUDE_CONFIG_DIR=<path>`. List many at once with `--all` (respects `--include-archived`, `--limit <n>`).
 
-## Separate Profiles
+## Separate Profiles for Merge
 
 If the old account used a different Claude user-data directory or the new account uses a different `CLAUDE_CONFIG_DIR`, pass paths explicitly:
 
@@ -121,7 +146,7 @@ python3 scripts/claude_desktop_code_session_restore.py sync \
   --source-claude-config-dir "$HOME/.claude-old"
 ```
 
-## Repeated Account Switching
+## Registered Sources for Merge
 
 Register known profiles once, then future `sync` calls include them as sources. Prefer `snapshot --register` when the profile is the current Claude state:
 
@@ -142,11 +167,11 @@ python3 scripts/claude_desktop_code_session_restore.py register-profile \
 
 ## Safety Rules
 
-- Default import is active sessions only: `isArchived != true`.
-- The script creates a backup of the target Code session index before copying.
-- `sync`, `snapshot`, and real `adopt-cli` writes abort if the Claude Desktop or Claude Code CLI writer is running; only use `--ignore-running` after checking that the process is not actively writing session metadata. `sync --dry-run` and `adopt-cli --dry-run` are read-only.
-- Existing target files are not overwritten unless `--overwrite-index` or `--overwrite-transcript` is explicitly passed.
-- If a transcript is missing, the corresponding session is skipped unless `--allow-missing-transcript` is passed.
+- `sync` imports active sessions by default. Full replacement includes archived sessions.
+- `sync` backs up the destination index. Full replacement requires the verified rollback snapshot above.
+- `replace`, `sync`, `snapshot`, and `adopt-cli` writes check for Claude Desktop and Claude Code writers. The `replace`, `sync`, and `adopt-cli` dry runs are read-only. Only use `--ignore-running` on commands that support it after checking that the process is not actively writing session metadata.
+- For `sync`, pass `--overwrite-index` or `--overwrite-transcript` to overwrite the corresponding files.
+- For `sync`, missing transcripts cause skips unless `--allow-missing-transcript` is passed. Resolve missing source data before a full replacement.
 - Prefer `--dry-run` first when using non-default profile paths.
 - Do not guess an ambiguous target from directory modification time; resolve the intended account/workspace and pass `--target-index`.
 - Snapshots are staged and hash-verified before publication/registration. `--force` retains the previous snapshot until and after successful replacement.
@@ -156,8 +181,9 @@ python3 scripts/claude_desktop_code_session_restore.py register-profile \
 ## Commands
 
 - `scan`: show known app-support directories, transcript roots, target index, and session counts.
-- `snapshot --register`: copy current `claude-code-sessions` and `projects` into `~/.claude-desktop-code-session-restore/pre-switch-backups/` and register the snapshot as a future source.
-- `sync`: copy active source `local_*.json` session indexes into the current target account and copy matching transcripts when needed.
+- `snapshot`: copy `claude-code-sessions` and `projects` into `~/.claude-desktop-code-session-restore/pre-switch-backups/` by default. Add `--register` only when saving a future `sync` source.
+- `replace --source-index <workspace> --target-index <workspace>`: replace the selected destination workspace with the source's full active and archived session set. Use `--dry-run` to review changes. The verified destination snapshot is retained for separate cleanup after owner confirmation.
+- `sync`: merge source `local_*.json` session indexes and matching transcripts into the target account. The default selection is active sessions.
 - `adopt-cli --session <cliSessionId>`: create a Desktop `local_*.json` index for a plain Claude Code CLI JSONL transcript.
 - `export-cli --title <substring> | --session <id> | --all`: print the `claude --resume <cliSessionId>` command to continue a Desktop Code session in the CLI; read-only unless `--to-config-dir` is passed.
 - `verify`: validate canonical index filenames, unique Desktop/CLI identities, and valid target-local transcripts containing the expected session ID. Source backups never count as restored target data.

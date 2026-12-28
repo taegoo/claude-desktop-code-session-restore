@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -940,6 +941,376 @@ def verify(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass
+class ReplacementPath:
+    live: Path
+    staged: Path | None
+    retired: Path
+    before: dict | None
+
+
+@dataclass(frozen=True)
+class TranscriptReplacement:
+    source: Path | None
+    before: dict | None
+    after: dict | None
+
+
+def replacement_workspace(raw: str, app_support: Path | None = None, existing: bool = True) -> IndexDir:
+    path = Path(os.path.abspath(Path(raw).expanduser()))
+    root = path.parent.parent
+    if (root.name != "claude-code-sessions" or path.resolve() != path
+            or (app_support is not None and root.parent != app_support)
+            or not path.parent.is_dir() or ((existing or path.exists()) and not path.is_dir())):
+        raise SystemExit(f"Expected a workspace under claude-code-sessions/<account>/<workspace>: {path}")
+    return IndexDir(path.parent.name, path.name, path, str(root.parent))
+
+
+def replacement_fingerprint(path: Path) -> dict | None:
+    if path.is_symlink():
+        raise SystemExit(f"Replacement refuses a symlink: {path}")
+    if not path.exists():
+        return None
+    if path.is_dir():
+        return {"files": inventory({"tree": path}),
+                "directories": sorted(p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_dir())}
+    if not path.is_file():
+        raise SystemExit(f"Replacement requires regular files and directories: {path}")
+    before = path.stat()
+    digest = sha256(path)
+    after = path.stat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+        raise SystemExit(f"File changed while hashing: {path}")
+    return {"size": before.st_size, "sha256": digest}
+
+
+def replacement_transcripts(root: Path, ids: set[str]) -> dict[str, Path]:
+    transcripts = {}
+    for path in sorted(root.glob("*/*.jsonl")):
+        if path.stem not in ids:
+            continue
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stem in transcripts:
+            raise SystemExit(f"Ambiguous or unsafe transcript path for {path.stem}: {path}")
+        transcripts[path.stem] = path
+    return transcripts
+
+
+def protected_transcript_ids(args: argparse.Namespace, target_app: Path, target_projects: Path,
+                             replaced: set[Path]) -> set[str]:
+    app_dirs = [target_app]
+    for profile in load_registered_profiles(expand_path(args.bridge_root)):
+        if profile.app_support_dir and profile.claude_config_dir == target_projects.parent:
+            app_dirs.append(profile.app_support_dir)
+    outside = [index for index in discover_index_dirs(app_dirs) if index.path.resolve() not in replaced]
+    ids = set()
+    for record in load_sessions(outside, include_archived=True, strict=True):
+        ids.update(linked_transcript_ids(record))
+    return ids
+
+
+def linked_transcript_ids(record: SessionRecord) -> set[str]:
+    prior = record.data.get("priorCliSessionIds")
+    links = [record.cli_session_id, record.data.get("lastAssistantCliSessionId")]
+    if isinstance(prior, list):
+        links.extend(prior)
+    return {value for value in links if isinstance(value, str) and value}
+
+
+def replacement_transcript_plan(source_projects: Path, target_projects: Path, records: list[SessionRecord],
+                                old_ids: set[str], protected: set[str]) -> dict[Path, TranscriptReplacement]:
+    source_ids = {record.data["cliSessionId"] for record in records}
+    source = replacement_transcripts(source_projects, source_ids)
+    target = replacement_transcripts(target_projects, old_ids | source_ids)
+    owned = old_ids - protected if source_projects != target_projects else set()
+    plan = {}
+    for cli_id in sorted(source_ids):
+        path = source.get(cli_id)
+        if path is None:
+            raise SystemExit(f"Source transcript is missing: {cli_id}")
+        problem = transcript_problem(path, cli_id)
+        if problem:
+            raise SystemExit(f"Source transcript {cli_id}: {problem}")
+        dest = target_projects / path.relative_to(source_projects)
+        if dest.parent.is_symlink() or (dest.parent.exists() and not dest.parent.is_dir()):
+            raise SystemExit(f"Unsafe destination transcript directory: {dest.parent}")
+        old = target.get(cli_id)
+        if old and old != dest:
+            if cli_id not in owned:
+                raise SystemExit(f"Shared or unowned transcript is stored at a different path: {old}")
+            for outgoing in (old, old.with_suffix("")):
+                plan[outgoing] = TranscriptReplacement(None, replacement_fingerprint(outgoing), None)
+        for incoming, outgoing in ((path, dest), (path.with_suffix(""), dest.with_suffix(""))):
+            expected = replacement_fingerprint(incoming)
+            if incoming != path and expected is not None and "files" not in expected:
+                raise SystemExit(f"Expected a session data directory: {incoming}")
+            before = expected if incoming == outgoing else replacement_fingerprint(outgoing)
+            if before is not None and before != expected and not (cli_id in owned and old == dest):
+                raise SystemExit(f"Conflicting shared or unowned transcript data: {outgoing}")
+            plan[outgoing] = TranscriptReplacement(incoming, before, expected)
+
+    for cli_id in sorted(owned - source_ids):
+        if cli_id in target:
+            path = target[cli_id]
+            for outgoing in (path, path.with_suffix("")):
+                plan[outgoing] = TranscriptReplacement(None, replacement_fingerprint(outgoing), None)
+    return plan
+
+
+def replacement_archive_cache(source: IndexDir, records: list[SessionRecord]) -> dict | None:
+    cache = source.path / "archived-sessions.idx"
+    if not cache.exists():
+        return None
+    data = load_json(cache)
+    if data.get("v") != 1 or not isinstance(data.get("archived"), list):
+        raise SystemExit(f"Unsupported source archive cache: {cache}")
+    data["archived"] = sorted(record.session_id for record in records if record.is_archived)
+    return data
+
+
+def require_replacement_fingerprints(expected: dict[Path, dict | None], label: str) -> None:
+    for path, original in expected.items():
+        if replacement_fingerprint(path) != original:
+            raise SystemExit(f"{label}: {path}")
+
+
+def clean_replacement_stage(path: Path) -> None:
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        print(f"Could not clear temporary replacement data at {path}: {exc}", file=sys.stderr)
+
+
+def publish_replacement(changes: list[ReplacementPath], expected: dict[Path, dict | None],
+                        target_projects: Path, transcript_paths: dict[str, Path], stages: ExitStack) -> None:
+    created_dirs = []
+    try:
+        # Retire the complete workspace(s) before publishing any new session data.
+        for change in changes:
+            if change.before is not None:
+                change.live.rename(change.retired)
+        # The plan lists workspaces first. Publish the transcripts before the indexes.
+        for change in reversed(changes):
+            if change.staged is None:
+                continue
+            if not change.live.parent.exists():
+                created_dirs.append(change.live.parent)
+                change.live.parent.mkdir()
+            if change.live.exists() or change.live.is_symlink():
+                raise SystemExit(f"Destination path reappeared during replacement: {change.live}")
+            change.staged.rename(change.live)
+        require_replacement_fingerprints(expected, "Published replacement differs from its verified staging")
+        if replacement_transcripts(target_projects, set(transcript_paths)) != transcript_paths:
+            raise SystemExit("Published transcript locations differ from the source plan.")
+    except BaseException:
+        try:
+            for change in reversed(changes):
+                if change.staged is not None and not change.staged.exists():
+                    change.live.rename(change.staged)
+                if change.retired.exists():
+                    if change.live.exists() or change.live.is_symlink():
+                        raise SystemExit(f"Rollback path is occupied: {change.live}")
+                    change.retired.rename(change.live)
+            for directory in reversed(created_dirs):
+                if directory.exists():
+                    directory.rmdir()
+            require_replacement_fingerprints({change.live: change.before for change in changes},
+                                             "Rollback differs from the original destination")
+        except BaseException as exc:
+            stages.pop_all()  # Preserve retired copies for manual recovery.
+            raise SystemExit(f"Automatic rollback could not be verified. Keep Claude closed and use the retained snapshot and staging paths. {exc}") from exc
+        print("replacement rolled back and original paths verified", file=sys.stderr)
+        raise
+
+
+def apply_replacement(args: argparse.Namespace, target_roots: dict[str, Path],
+                      workspace_files: dict[Path, list[Path]], workspace_caches: dict[Path, dict],
+                      transcript_plan: dict[Path, TranscriptReplacement], source_before: dict[Path, dict | None],
+                      target_before: dict[Path, dict | None], removals: set[Path]) -> None:
+    name = f"replace-{stamp()}-{uuid.uuid4().hex[:8]}"
+    bridge_root = expand_path(args.bridge_root)
+    backup = bridge_root / "pre-switch-backups" / name
+    snapshot(argparse.Namespace(**{**vars(args), "name": name, "register": False,
+                                   "force": False, "ignore_running": False}))
+    if verify_snapshot(argparse.Namespace(snapshot=backup)):
+        raise SystemExit("Destination rollback snapshot failed verification.")
+    backup_files = load_json(backup / "manifest.json")["files"]
+
+    with ExitStack() as stages:
+        index_stage = Path(tempfile.mkdtemp(prefix=".replace-", dir=target_roots["claude-code-sessions"].parent))
+        stages.callback(clean_replacement_stage, index_stage)
+        project_stage = Path(tempfile.mkdtemp(prefix=".replace-", dir=target_roots["projects"].parent))
+        stages.callback(clean_replacement_stage, project_stage)
+        expected = {}
+        transcript_paths = {}
+        changes = []
+        for number, (live, before) in enumerate(target_before.items()):
+            is_workspace = live in workspace_files or live in removals
+            stage = index_stage if is_workspace else project_stage
+            staged = stage / f"new-{number}"
+            if live in workspace_files:
+                staged.mkdir()
+                index_files = {}
+                for source in workspace_files[live]:
+                    shutil.copy2(source, staged / source.name)
+                    index_files[f"tree/{source.name}"] = source_before[source]
+                if live in workspace_caches:
+                    save_json(staged / "archived-sessions.idx", workspace_caches[live])
+                    index_files["tree/archived-sessions.idx"] = replacement_fingerprint(staged / "archived-sessions.idx")
+                if replacement_fingerprint(staged) != {"files": index_files, "directories": []}:
+                    raise SystemExit(f"Staged workspace differs from the source plan: {live}")
+            if is_workspace:
+                after = replacement_fingerprint(staged)
+            else:
+                change = transcript_plan[live]
+                after = change.after
+                if after is not None:
+                    if live.suffix == ".jsonl":
+                        transcript_paths[live.stem] = live
+                    if after != before:
+                        if "files" in after:
+                            shutil.copytree(change.source, staged)
+                        else:
+                            shutil.copy2(change.source, staged)
+                        if replacement_fingerprint(staged) != after:
+                            raise SystemExit(f"Staged transcript data differs from source: {live}")
+            expected[live] = after
+            if live in workspace_files or before != after:
+                anchor = live if live.exists() else live.parent
+                if not anchor.exists():
+                    anchor = anchor.parent
+                if anchor.stat().st_dev != stage.stat().st_dev:
+                    raise SystemExit(f"Replacement staging and destination must share a filesystem: {live}")
+                changes.append(ReplacementPath(live, staged if after is not None else None,
+                                               stage / f"old-{number}", before))
+
+        recovery_paths = []
+        for change in changes:
+            label = "projects"
+            if change.live in workspace_files or change.live in removals:
+                label = "claude-code-sessions"
+            relative = Path(label) / change.live.relative_to(target_roots[label])
+            recovery_paths.append({
+                "live": str(change.live), "retired": str(change.retired),
+                "staged": str(change.staged) if change.staged else None,
+                "snapshot_relative": relative.as_posix() if change.before is not None else None,
+            })
+        save_json(backup / "replacement-plan.json", {"paths": recovery_paths})
+        require_replacement_fingerprints(source_before, "Source changed after preflight")
+        require_replacement_fingerprints(target_before, "Destination changed after preflight")
+        if inventory(target_roots) != backup_files:
+            raise SystemExit("Live destination differs from the verified rollback snapshot.")
+        assert_claude_not_running(False)
+        try:
+            publish_replacement(changes, expected, target_roots["projects"], transcript_paths, stages)
+        except OSError as exc:
+            raise SystemExit(f"Could not publish replacement: {exc}") from exc
+    print(f"replacement verified; destination rollback snapshot retained: {backup}")
+
+
+def replace(args: argparse.Namespace) -> int:
+    if len(args.source_index) != len(args.target_index):
+        raise SystemExit("Pass one --target-index for each --source-index, in matching order.")
+    target_app = expand_path(args.target_app_support_dir)
+    target_config = expand_path(args.target_claude_config_dir)
+    target_projects = target_config / "projects"
+    source_projects = expand_path(args.source_claude_config_dir or target_config) / "projects"
+    target_roots = {"claude-code-sessions": target_app / "claude-code-sessions", "projects": target_projects}
+    for root in (*target_roots.values(), source_projects):
+        if not root.is_dir() or root.is_symlink():
+            raise SystemExit(f"Required session data directory is missing or symlinked: {root}")
+    if source_projects.samefile(target_projects):
+        source_projects = target_projects
+
+    sources = [replacement_workspace(path) for path in args.source_index]
+    targets = [replacement_workspace(path, target_app, existing=False) for path in args.target_index]
+    removed = [replacement_workspace(path, target_app, existing=False) for path in args.remove_target_index]
+    source_paths = {index.path for index in sources}
+    replaced = {index.path for index in targets + removed}
+    if (len(source_paths) != len(sources) or len(replaced) != len(targets) + len(removed)
+            or source_paths & replaced or len({path.parent for path in source_paths}) != 1
+            or len({path.parent for path in replaced}) != 1):
+        raise SystemExit("Use distinct workspace paths from one source account and one destination account.")
+    existing = [path.stat() for path in source_paths | replaced if path.exists()]
+    if len({(info.st_dev, info.st_ino) for info in existing}) != len(existing):
+        raise SystemExit("Source and destination must not alias the same workspace directory.")
+
+    index_roots = {index.path.parent.parent for index in sources + targets}
+    project_roots = {source_projects, target_projects}
+    for root in index_roots | project_roots:
+        if any(other != root and path_is_relative_to(other, root) for other in index_roots | project_roots):
+            raise SystemExit("Replacement index and transcript roots must be separate or shared at the same path.")
+        if path_is_relative_to(expand_path(args.bridge_root) / "pre-switch-backups", root):
+            raise SystemExit("The replacement backup must be outside the live and source session data.")
+
+    with ExitStack() as locks:
+        if not args.dry_run:
+            assert_claude_not_running(False)
+            import fcntl
+
+            writable_roots = set(target_roots.values())
+            for root in sorted(index_roots | project_roots):
+                descriptor = os.open(root, os.O_RDONLY)
+                locks.callback(os.close, descriptor)
+                mode = fcntl.LOCK_EX if root in writable_roots else fcntl.LOCK_SH
+                try:
+                    fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise SystemExit(f"Another replacement is using this session data: {root}") from exc
+
+        workspace_files, workspace_caches, source_before = {}, {}, {}
+        records = []
+        for source, target in zip(sources, targets):
+            source_before[source.path] = replacement_fingerprint(source.path)
+            sessions = load_sessions([source], include_archived=True, strict=True)
+            problems = index_problems(sessions)
+            if problems:
+                raise SystemExit(f"Source index {source.path}: {', '.join(sorted(set(problems)))}")
+            if not sessions and not args.allow_empty_source:
+                raise SystemExit(f"Source workspace is empty: {source.path}. Pass --allow-empty-source to replace it as empty.")
+            records.extend(sessions)
+            workspace_files[target.path] = [record.path for record in sessions]
+            for record in sessions:
+                source_before[record.path] = replacement_fingerprint(record.path)
+            cache = replacement_archive_cache(source, sessions)
+            if cache is not None:
+                workspace_caches[target.path] = cache
+
+        removals = {index.path for index in removed}
+        target_before = {path: replacement_fingerprint(path) for path in [*workspace_files, *sorted(removals)]}
+        old_sessions = load_sessions(targets + removed, include_archived=True)
+        old_ids = {record.cli_session_id for record in old_sessions if record.cli_session_id}
+        protected = set()
+        if source_projects != target_projects:
+            protected = protected_transcript_ids(args, target_app, target_projects, replaced)
+        source_ids = {record.cli_session_id for record in records}
+        for record in records:
+            protected.update(linked_transcript_ids(record) - source_ids)
+        transcript_plan = replacement_transcript_plan(source_projects, target_projects, records, old_ids, protected)
+        for path, change in transcript_plan.items():
+            target_before[path] = change.before
+            if change.source is not None:
+                source_before[change.source] = change.after
+
+        print(f"replacement: workspaces={len(targets)} removed-workspaces={len(removed)} "
+              f"active={sum(not record.is_archived for record in records)} archived={sum(record.is_archived for record in records)}")
+        for source, target in zip(sources, targets):
+            incoming = {path.name for path in workspace_files[target.path]}
+            current = {path.name for path in target.path.glob("local_*.json")}
+            print(f"  replace {target.path} from {source.path} "
+                  f"(source entries={len(incoming)}, destination-only entries={len(current - incoming)})")
+        for index in removed:
+            print(f"  remove workspace {index.path}")
+        for path, change in transcript_plan.items():
+            if change.before != change.after:
+                print(f"  {'copy to' if change.after is not None else 'remove'} {path}")
+        if args.dry_run:
+            print("dry-run complete; no files were changed")
+        else:
+            apply_replacement(args, target_roots, workspace_files, workspace_caches,
+                              transcript_plan, source_before, target_before, removals)
+    return 0
+
+
 def sync(args: argparse.Namespace) -> int:
     if not args.dry_run:
         assert_claude_not_running(args.ignore_running)
@@ -1519,6 +1890,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--ignore-running", action="store_true")
     p_sync.add_argument("--session", default="", help="Import only this local session id or cliSessionId.")
     p_sync.set_defaults(func=sync)
+
+    p_replace = sub.add_parser("replace", help="Replace destination Code workspaces from an explicit source with verified rollback.")
+    p_replace.add_argument("--source-index", action="append", required=True, help="Source workspace. Repeat with a corresponding --target-index for each workspace.")
+    p_replace.add_argument("--target-index", action="append", required=True, help="Destination workspace. Pair with --source-index in the same order.")
+    p_replace.add_argument("--remove-target-index", action="append", default=[], help="Remove a destination-only workspace in the same account. May be repeated.")
+    p_replace.add_argument("--target-app-support-dir", default=str(DEFAULT_APP_SUPPORT))
+    p_replace.add_argument("--target-claude-config-dir", default=str(DEFAULT_CLAUDE_CONFIG))
+    p_replace.add_argument("--source-claude-config-dir", help="Source Claude config directory. Defaults to the destination config for shared transcripts.")
+    p_replace.add_argument("--allow-empty-source", action="store_true", help="Allow an intentionally empty source workspace.")
+    p_replace.add_argument("--dry-run", action="store_true", help="Validate the source and print the replacement plan without writing files.")
+    p_replace.set_defaults(func=replace)
 
     p_adopt = sub.add_parser("adopt-cli", help="Make plain Claude Code CLI JSONL sessions appear in Desktop Code.")
     p_adopt.add_argument("--target-app-support-dir", default=str(DEFAULT_APP_SUPPORT))

@@ -59,6 +59,11 @@ class RestoreTests(unittest.TestCase):
         return self.run_command('sync', '--source-app-support-dir', str(self.source),
                                 '--source-claude-config-dir', str(self.source_config), *extra)
 
+    def replace(self, *extra):
+        return self.run_command('replace', '--source-index', str(self.source_index),
+                                '--target-index', str(self.index),
+                                '--source-claude-config-dir', str(self.source_config), *extra)
+
     def test_verify_does_not_count_backup_as_restored(self):
         self.record(self.index)
         self.transcript(self.source_config)
@@ -257,6 +262,153 @@ class RestoreTests(unittest.TestCase):
         before = sorted(str(p) for p in self.root.rglob('*'))
         self.assertEqual(0, self.sync('--dry-run'))
         self.assertEqual(before, sorted(str(p) for p in self.root.rglob('*')))
+
+    def test_replace_copies_exact_indexes_and_transcripts_with_verified_backup(self):
+        active = self.record(self.source_index, title='source')
+        active.write_text(active.read_text().rstrip() + '\n\n')
+        archived = self.record(self.source_index, sid='local_archived', cli='archived', isArchived=True)
+        self.transcript(self.source_config, cli='archived')
+        source_transcript = self.transcript(self.source_config, text='source', folder='-source-project')
+        source_sidecar = source_transcript.with_suffix('') / 'subagents'
+        source_sidecar.mkdir(parents=True)
+        (source_sidecar / 'agent.jsonl').write_text('agent data')
+        restore.save_json(self.source_index / 'archived-sessions.idx', {'v': 1, 'archived': []})
+
+        self.record(self.index, title='destination')
+        self.record(self.index, sid='local_extra', cli='extra')
+        old_transcript = self.transcript(self.config, text='destination')
+        extra_transcript = self.transcript(self.config, cli='extra')
+        standalone = self.transcript(self.config, cli='standalone')
+        (self.index / 'deleted_archived').write_text('marker')
+        (self.index / 'stale-directory').mkdir()
+        before = restore.inventory({'claude-code-sessions': self.app / 'claude-code-sessions',
+                                    'projects': self.config / 'projects'})
+
+        self.assertEqual(0, self.replace('--dry-run'))
+        self.assertFalse(self.state.exists())
+        self.assertTrue(extra_transcript.exists())
+        self.assertTrue((self.index / 'deleted_archived').exists())
+        self.assertEqual(0, self.replace())
+
+        self.assertEqual({'archived-sessions.idx', active.name, archived.name},
+                         {path.name for path in self.index.iterdir()})
+        self.assertEqual(active.read_bytes(), (self.index / active.name).read_bytes())
+        self.assertEqual(archived.read_bytes(), (self.index / archived.name).read_bytes())
+        self.assertEqual(['local_archived'], restore.load_json(self.index / 'archived-sessions.idx')['archived'])
+        installed = self.config / source_transcript.relative_to(self.source_config)
+        self.assertEqual(source_transcript.read_bytes(), installed.read_bytes())
+        self.assertEqual('agent data', (installed.with_suffix('') / 'subagents/agent.jsonl').read_text())
+        self.assertFalse(old_transcript.exists())
+        self.assertFalse(extra_transcript.exists())
+        self.assertTrue(standalone.exists())
+        self.assertEqual(0, self.run_command('verify', '--target-index', str(self.index)))
+        backup, = (self.state / 'pre-switch-backups').iterdir()
+        self.assertEqual(before, restore.load_json(backup / 'manifest.json')['files'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, restore.main(['verify-snapshot', str(backup)]))
+
+    def test_replace_maps_multiple_workspaces_and_removes_only_explicit_workspace(self):
+        self.record(self.source_index)
+        self.transcript(self.config)
+        self.record(self.index, cli='old')
+        shared_old = self.transcript(self.config, cli='old')
+        another_source = self.source_index.parent / 'source-two'
+        another_source.mkdir()
+        self.record(another_source, sid='local_two', cli='cli-two')
+        self.transcript(self.config, cli='cli-two')
+        another_target = self.index.parent / 'target-two'
+        removed = self.index.parent / 'obsolete'
+        removed.mkdir()
+        self.record(removed, cli='old')
+        unrelated = self.app / 'claude-code-sessions/unrelated/workspace'
+        unrelated.mkdir(parents=True)
+        unchanged = self.record(unrelated, cli='old').read_bytes()
+
+        self.assertEqual(0, self.replace('--source-claude-config-dir', str(self.config),
+                                         '--source-index', str(another_source), '--target-index', str(another_target),
+                                         '--remove-target-index', str(removed)))
+        self.assertTrue((another_target / 'local_two.json').exists())
+        self.assertFalse(removed.exists())
+        self.assertEqual(unchanged, (unrelated / 'local_one.json').read_bytes())
+        self.assertTrue(shared_old.exists())
+        self.assertEqual(0, self.replace('--dry-run', '--source-claude-config-dir', str(self.config),
+                                         '--source-index', str(another_source), '--target-index', str(another_target),
+                                         '--remove-target-index', str(removed)))
+
+    def test_replace_refuses_to_change_a_transcript_linked_by_another_workspace(self):
+        self.record(self.source_index)
+        self.transcript(self.source_config, text='source')
+        self.record(self.index)
+        original = self.transcript(self.config, text='destination')
+        unrelated = self.app / 'claude-code-sessions/other/workspace'
+        unrelated.mkdir(parents=True)
+        self.record(unrelated, cli='other', priorCliSessionIds=['cli-one'])
+        with self.assertRaisesRegex(SystemExit, 'Conflicting shared or unowned transcript'):
+            self.replace()
+        self.assertIn('destination', original.read_text())
+        self.assertFalse(self.state.exists())
+
+    def test_replace_refuses_to_use_a_destination_transcript_as_source(self):
+        self.record(self.source_index)
+        self.record(self.index, title='destination')
+        self.transcript(self.config)
+        with self.assertRaisesRegex(SystemExit, 'Source transcript is missing'):
+            self.replace()
+        self.assertFalse(self.state.exists())
+
+    def test_replace_requires_a_verified_snapshot_before_publishing(self):
+        self.record(self.source_index)
+        self.transcript(self.source_config)
+        original = self.record(self.index, title='destination').read_bytes()
+        with patch.object(restore, 'verify_snapshot', return_value=1):
+            with self.assertRaisesRegex(SystemExit, 'rollback snapshot failed verification'):
+                self.replace()
+        self.assertEqual(original, (self.index / 'local_one.json').read_bytes())
+        self.assertEqual([], list((self.config / 'projects').iterdir()))
+
+    def test_replace_rolls_back_after_a_publish_failure(self):
+        self.record(self.source_index, title='source')
+        self.transcript(self.source_config, folder='-source-project')
+        self.record(self.index, title='destination')
+        self.transcript(self.config, text='destination')
+        (self.index / 'deleted_one').write_text('marker')
+        roots = {'claude-code-sessions': self.app / 'claude-code-sessions', 'projects': self.config / 'projects'}
+        before = restore.inventory(roots)
+        rename = Path.rename
+
+        def fail_workspace_publish(path, destination):
+            if destination == self.index and path.name.startswith('new-'):
+                raise OSError('test workspace publish failure')
+            return rename(path, destination)
+
+        with patch.object(Path, 'rename', fail_workspace_publish):
+            with self.assertRaisesRegex(SystemExit, 'test workspace publish failure'):
+                self.replace()
+        self.assertEqual(before, restore.inventory(roots))
+        self.assertFalse((self.config / 'projects/-source-project').exists())
+        backup, = (self.state / 'pre-switch-backups').iterdir()
+        self.assertEqual(before, restore.load_json(backup / 'manifest.json')['files'])
+        self.assertEqual([], list(self.root.rglob('.replace-*')))
+
+    def test_replace_rolls_back_if_live_verification_fails(self):
+        self.record(self.source_index, title='source')
+        self.transcript(self.source_config, text='source')
+        self.record(self.index, title='destination')
+        self.transcript(self.config, text='destination')
+        roots = {'claude-code-sessions': self.app / 'claude-code-sessions', 'projects': self.config / 'projects'}
+        before = restore.inventory(roots)
+        require_fingerprints = restore.require_replacement_fingerprints
+
+        def fail_live_verification(expected, label):
+            if label.startswith('Published replacement'):
+                self.assertEqual('source', restore.load_json(self.index / 'local_one.json')['title'])
+                raise SystemExit('test live verification failure')
+            require_fingerprints(expected, label)
+
+        with patch.object(restore, 'require_replacement_fingerprints', fail_live_verification):
+            with self.assertRaisesRegex(SystemExit, 'test live verification failure'):
+                self.replace()
+        self.assertEqual(before, restore.inventory(roots))
 
     def test_adopt_does_not_inherit_template_conversation_state(self):
         self.record(self.index, sid='local_template', cli='template-cli',
